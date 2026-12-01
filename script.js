@@ -9,6 +9,60 @@ const supabaseClient =
         supabaseUrl,
         supabaseKey
     );
+let aktuelleBenutzerRolle = null;
+async function benutzerAnmelden() {
+    const email = document.getElementById("loginEmail").value.trim();
+    const passwort = document.getElementById("loginPasswort").value;
+
+    const { error } = await supabaseClient.auth.signInWithPassword({
+        email: email,
+        password: passwort
+    });
+
+    if (error) {
+        document.getElementById("loginFehler").textContent =
+            "Anmeldung fehlgeschlagen. Bitte Zugangsdaten prüfen.";
+        return;
+    }
+
+    document.getElementById("loginFehler").textContent = "";
+    
+ document.getElementById("loginBereich").style.display = "none";
+document.getElementById("dienstplanBereich").style.display = "block";
+const { data: { user } } = await supabaseClient.auth.getUser();
+
+const { data: rollenDaten, error: rollenFehler } = await supabaseClient
+    .from("benutzer_rollen")
+    .select("rolle")
+    .eq("user_id", user.id)
+    .single();
+
+if (rollenFehler || !rollenDaten) {
+    document.getElementById("loginFehler").textContent =
+        "Keine Benutzerberechtigung vorhanden.";
+    await supabaseClient.auth.signOut();
+    return;
+}
+
+aktuelleBenutzerRolle = rollenDaten.rolle;
+document.getElementById("btnFuhrpark").style.display =
+    (aktuelleBenutzerRolle === "fuhrpark" ||
+     aktuelleBenutzerRolle === "admin")
+        ? "block"
+        : "none";
+
+document.getElementById("btnAdmin").style.display =
+    aktuelleBenutzerRolle === "admin"
+        ? "block"
+        : "none";
+await initialisiereDienstplan();
+
+}
+
+document.addEventListener("DOMContentLoaded", function() {
+    document.getElementById("loginButton")
+        .addEventListener("click", benutzerAnmelden);
+});
 let aktuellerFahrer = "";
 let aktuellesDatum = "";
 
@@ -73,14 +127,13 @@ function findeDienstKonflikt(
 
     for (const key in plan) {
 
-        const eintrag =
-            plan[key];
+        const eintrag = plan[key];
 
-        const fahrer =
-            key.split("_")[0];
+        const trenner = key.lastIndexOf("_");
 
-        const planDatum =
-            key.split("_")[1];
+        const fahrer = key.slice(0, trenner);
+
+        const planDatum = key.slice(trenner + 1);
 
         if (
             fahrer !== aktuellerFahrer &&
@@ -88,15 +141,11 @@ function findeDienstKonflikt(
             eintrag.art === "Dienst" &&
             eintrag.dienst === dienst
         ) {
-
             return fahrer;
-
         }
-
     }
 
     return null;
-
 }
 function istDienstVerplant(
     dienst,
@@ -162,6 +211,9 @@ function zeigeMeldung(text) {
     }, 3000);
 }
 function toggleAdmin() {
+    if (aktuelleBenutzerRolle !== "admin") {
+        return;
+    }
 
     const menu =
         document.getElementById(
@@ -185,7 +237,12 @@ function toggleAdmin() {
 
 }
 function toggleFuhrpark() {
-
+    if (
+        aktuelleBenutzerRolle !== "fuhrpark" &&
+        aktuelleBenutzerRolle !== "admin"
+    ) {
+        return;
+    }
     const menu =
         document.getElementById(
             "fuhrparkMenu"
@@ -238,6 +295,28 @@ function zeigeKonflikt(
     ).style.display =
         "flex";
 
+}
+function bestaetigeDplAenderung(
+    fahrer,
+    datum,
+    alterWert,
+    neuerWert,
+    callback
+) {
+
+    const text =
+        "Fahrer: " + fahrer + "<br>" +
+        "Datum: " + datum + "<br><br>" +
+        "Bisher: " + alterWert + "<br>" +
+        "Neu: " + neuerWert + "<br><br>" +
+        "Änderung wirklich speichern?";
+
+    zeigeKonflikt(
+        "Dienstplanänderung bestätigen",
+        text,
+        "Änderung speichern",
+        callback
+    );
 }
 function konfliktFortfahren() {
 
@@ -710,6 +789,37 @@ function fahrzeugInfo() {
     ).style.display = "flex";
 
 }
+function ladeDragDropFahrzeuge(bisherigesFahrzeug = "") {
+
+    const select =
+        document.getElementById("dragDropFahrzeug");
+
+    if (!select) return;
+
+    select.innerHTML = "";
+
+    const leerOption = document.createElement("option");
+    leerOption.value = "";
+    leerOption.textContent = "Kein Fahrzeug ausgewählt";
+    select.appendChild(leerOption);
+
+    fahrzeugStammdaten.forEach(fahrzeug => {
+
+        const option = document.createElement("option");
+
+        option.value = fahrzeug.interne_ID;
+
+        option.textContent =
+            fahrzeug.kennzeichen +
+            " - " +
+            fahrzeug.interne_ID;
+
+        select.appendChild(option);
+
+    });
+
+    select.value = bisherigesFahrzeug || "";
+}
 function aktualisiereFahrzeugInfo() {
 
     const fahrzeugID =
@@ -782,14 +892,82 @@ document.getElementById(
 /* ==========================
    MODAL
 ========================== */
+let sperrIntervall = null;
+let urspruenglicherPlanStand = null;
+function starteSperrVerlaengerung(fahrer, datum) {
+
+    if (sperrIntervall !== null) {
+        clearInterval(sperrIntervall);
+    }
+
+    sperrIntervall = setInterval(async function () {
+
+        const { data, error } = await supabaseClient.rpc(
+            "dpl_zelle_sperren",
+            {
+                p_fahrer: fahrer,
+                p_datum: datum
+            }
+        );
+
+        if (error || data !== true) {
+            clearInterval(sperrIntervall);
+            sperrIntervall = null;
+
+            zeigeMeldung(
+                "⚠️ Bearbeitungssperre konnte nicht verlängert werden"
+            );
+        }
+
+    }, 120000);
+}
 
 async function zelleBearbeiten(name, datum) {
+    const { data: sperreErhalten, error: sperrFehler } =
+        await supabaseClient.rpc("dpl_zelle_sperren", {
+            p_fahrer: name,
+            p_datum: datum
+        });
 
+    if (sperrFehler) {
+        console.error(sperrFehler);
+        zeigeMeldung("❌ Bearbeitungssperre konnte nicht geprüft werden");
+        return;
+    }
+
+if (!sperreErhalten) {
+
+    const { data: sperrInfo, error: infoFehler } =
+        await supabaseClient.rpc("dpl_sperre_info", {
+            p_fahrer: name,
+            p_datum: datum
+        });
+
+    if (infoFehler) {
+        console.error(infoFehler);
+    }
+
+    const benutzer =
+        sperrInfo?.[0]?.benutzer_name ||
+        "einem anderen Disponenten";
+
+    zeigeMeldung(
+        "🔒 Diese Zelle wird bereits von " +
+        benutzer +
+        " bearbeitet."
+    );
+
+    return;
+}
     aktuellerFahrer = name;
     aktuellesDatum = datum;
+   starteSperrVerlaengerung(name, datum); 
 await ladeDienste();
     const k = getKey(name, datum);
-
+urspruenglicherPlanStand = {
+    id: plan[k]?.id || null,
+    updated_at: plan[k]?.updated_at || null
+};
     const stamm =
         findeStammdaten(name);
 
@@ -837,12 +1015,35 @@ artGeaendert();
     ).style.display = "flex";
 }
 
-function schliessenModal() {
-
+async function schliessenModal() {
+    if (sperrIntervall !== null) {
+        clearInterval(sperrIntervall);
+        sperrIntervall = null;
+    }
     document.getElementById(
         "modalOverlay"
     ).style.display = "none";
+
+    if (aktuellerFahrer && aktuellesDatum) {
+
+        const { error } = await supabaseClient.rpc(
+            "dpl_zelle_freigeben",
+            {
+                p_fahrer: aktuellerFahrer,
+                p_datum: aktuellesDatum
+            }
+        );
+
+        if (error) {
+            console.error(
+                "Fehler beim Freigeben der Zelle:",
+                error
+            );
+        }
+    }
+    urspruenglicherPlanStand = null;
 }
+
 function artGeaendert() {
 
     const art =
@@ -872,57 +1073,138 @@ function artGeaendert() {
 }
 function entferneEintrag() {
 
-zeigeKonflikt(
+    const key = getKey(
+        aktuellerFahrer,
+        aktuellesDatum
+    );
 
-    "Eintrag entfernen",
+    const eintrag = plan[key];
 
-    "Eintrag wirklich entfernen?",
+    const istFrei = eintrag?.art === "Frei";
 
-    "Entfernen",
+    zeigeKonflikt(
+        istFrei ? "Frei entfernen" : "Eintrag entfernen",
+        istFrei
+            ? "Frei entfernen und vorherigen Dienst wiederherstellen?"
+            : "Eintrag wirklich entfernen?",
+        "Entfernen",
 
-    async function () {
+        async function () {
+const { data: hatSperre, error: sperrFehler } =
+    await supabaseClient.rpc("dpl_hat_sperre", {
+        p_fahrer: aktuellerFahrer,
+        p_datum: aktuellesDatum
+    });
 
-        const key =
-            getKey(
-                aktuellerFahrer,
-                aktuellesDatum
+if (sperrFehler || hatSperre !== true) {
+    console.error("Sperrprüfung:", sperrFehler);
+
+    zeigeMeldung(
+        "🔒 Entfernen nicht möglich: Bearbeitungssperre fehlt"
+    );
+
+    return;
+}
+            if (istFrei && eintrag.dienst) {
+
+                const { error } =
+                    await supabaseClient
+                        .from("Planung")
+                        .update({
+                            art: "Dienst"
+                        })
+                        .eq("fahrer", aktuellerFahrer)
+                        .eq("datum", aktuellesDatum);
+
+                if (error) {
+                    console.log(error);
+                    zeigeMeldung("❌ Fehler beim Wiederherstellen");
+                    return;
+                }
+
+            } else {
+
+const daten = {
+    fahrer: aktuellerFahrer,
+    datum: aktuellesDatum,
+    art: "Leer",
+    dienst: eintrag?.dienst || "",
+    fahrzeug: ""
+};
+
+let ergebnis;
+
+if (eintrag?.id) {
+
+    ergebnis = await supabaseClient
+        .from("Planung")
+        .update(daten)
+        .eq("id", eintrag.id);
+
+} else {
+
+    ergebnis = await supabaseClient
+        .from("Planung")
+        .insert([daten]);
+
+}
+
+const error = ergebnis.error;
+
+                if (error) {
+                    console.log(error);
+                    zeigeMeldung("❌ Fehler beim Entfernen");
+                    return;
+                }
+
+            }
+
+            await ladePlanung();
+            await ladeFehlzeiten();
+
+            ladePlan();
+            schliessenModal();
+
+            zeigeMeldung(
+                istFrei && eintrag?.dienst
+                    ? "✅ Dienst wiederhergestellt"
+                    : "✅ Eintrag entfernt"
             );
 
-        delete plan[key];
-
-        const { error } =
-            await supabaseClient
-                .from("Planung")
-                .delete()
-                .eq(
-                    "fahrer",
-                    aktuellerFahrer
-                )
-                .eq(
-                    "datum",
-                    aktuellesDatum
-                );
-
-        if (error) {
-
-            console.log(error);
-
-            return;
-
         }
+    );
+}
+async function pruefePlanStand() {
 
-        ladePlan();
-
-        schliessenModal();
-
-        zeigeMeldung(
-            "✅ Eintrag entfernt"
-        );
-
+    if (!urspruenglicherPlanStand) {
+        return false;
     }
 
-);
+    const { data, error } = await supabaseClient
+        .from("Planung")
+        .select("id, updated_at")
+        .eq("fahrer", aktuellerFahrer)
+        .eq("datum", aktuellesDatum);
 
+    if (error) {
+        console.error(error);
+        return false;
+    }
+
+    const eintrag = data?.find(
+        e => e.id === urspruenglicherPlanStand.id
+    );
+
+    if (urspruenglicherPlanStand.id === null) {
+        return data.length === 0;
+    }
+
+    if (!eintrag) {
+        return false;
+    }
+
+    return eintrag.updated_at ===
+        urspruenglicherPlanStand.updated_at;
 }
 async function speicherePlanEintrag(
     key,
@@ -931,103 +1213,124 @@ async function speicherePlanEintrag(
     fahrzeug,
     alterEintrag
 ) {
+    const { data: hatSperre, error: sperrFehler } =
+        await supabaseClient.rpc("dpl_hat_sperre", {
+            p_fahrer: aktuellerFahrer,
+            p_datum: aktuellesDatum
+        });
 
-    plan[key] = {
+    if (sperrFehler || hatSperre !== true) {
+        console.error("Sperrprüfung:", sperrFehler);
+
+        zeigeMeldung(
+            "🔒 Speichern nicht möglich: Bearbeitungssperre fehlt"
+        );
+
+        return;
+    }
+    const planStandAktuell = await pruefePlanStand();
+
+if (!planStandAktuell) {
+    zeigeMeldung(
+        "⚠️ Die Planung wurde zwischenzeitlich verändert. Bitte neu laden."
+    );
+    return;
+}
+    const daten = {
+        fahrer: aktuellerFahrer,
+        datum: aktuellesDatum,
         art: art,
-        dienst:
-            dienst ||
-            alterEintrag?.dienst ||
-            "",
-        fahrzeug:
-            fahrzeug ||
-            alterEintrag?.fahrzeug ||
-            ""
+        dienst: dienst || alterEintrag?.dienst || "",
+        fahrzeug: fahrzeug || alterEintrag?.fahrzeug || ""
     };
 
-    const { error } =
-        await supabaseClient
+    let ergebnis;
+
+    if (alterEintrag?.id) {
+
+        // Vorhandenen Datensatz aktualisieren
+        ergebnis = await supabaseClient
             .from("Planung")
-            .upsert([
-                {
-                    fahrer:
-                        aktuellerFahrer,
+            .update(daten)
+            .eq("id", alterEintrag.id)
+        .select("id");
 
-                    datum:
-                        aktuellesDatum,
+    } else {
 
-                    art:
-                        art,
+        // Neuen Datensatz anlegen
+        ergebnis = await supabaseClient
+            .from("Planung")
+            .insert([daten]);
 
-                    dienst:
-                        dienst,
+    }
+if (
+    !ergebnis.error &&
+    alterEintrag?.id &&
+    (!ergebnis.data || ergebnis.data.length === 0)
+) {
+    zeigeMeldung(
+        "❌ Kein Planungseintrag aktualisiert"
+    );
+    return;
+}
+    if (ergebnis.error) {
 
-                    fahrzeug:
-                        fahrzeug
-                }
-            ]);
-
-    if (error) {
-
-        console.log(error);
+        console.log(ergebnis.error);
 
         zeigeMeldung(
             "❌ Fehler beim Speichern"
         );
 
         return;
-
     }
+
+    // Aktuelle Planung aus Supabase neu laden
+    await ladePlanung();
 
     schliessenModal();
 
     ladePlan();
 
+    zeigeMeldung(
+        "✅ Dienst gespeichert"
+    );
 }
 async function speichernZelle() {
 
-  const art =
-    document.getElementById(
-        "artInput"
-    ).value; 
+    const art =
+        document.getElementById("artInput").value;
 
     const dienst =
-        document.getElementById(
-            "dienstInput"
-        ).value;
+        document.getElementById("dienstInput").value;
 
     const fahrzeug =
-    document.getElementById(
-        "fahrzeugInput"
-    ).value;
+        document.getElementById("fahrzeugInput").value;
 
     const key =
-        getKey(aktuellerFahrer, aktuellesDatum
-        );
-    const alterEintrag =
-    plan[key];
-if (
-    art === "Dienst" &&
-    dienst
-) {
+        getKey(aktuellerFahrer, aktuellesDatum);
 
-    const konflikt =
-        findeDienstKonflikt(
-            dienst,
-            aktuellesDatum,
-            aktuellerFahrer
-        );
+    const alterEintrag = plan[key];
 
-    if (konflikt) {
+    const alterWert =
+        (alterEintrag?.art || "Leer") +
+        " | " +
+        (alterEintrag?.dienst || "") +
+        " | Fahrzeug: " +
+        (alterEintrag?.fahrzeug || "");
 
-   zeigeKonflikt(
+    const neuerWert =
+        art +
+        " | " +
+        dienst +
+        " | Fahrzeug: " +
+        fahrzeug;
 
-    "Dienst bereits verplant",
+    if (alterWert === neuerWert) {
+        zeigeMeldung("Keine Änderung vorhanden");
+        return;
+    }
 
-    konflikt,
-
-    "Trotzdem speichern",
-
-    async function () {
+    const speichern = async function () {
 
         await speicherePlanEintrag(
             key,
@@ -1037,27 +1340,69 @@ if (
             alterEintrag
         );
 
+    };
+
+    const bestaetigen = function () {
+
+        bestaetigeDplAenderung(
+            aktuellerFahrer,
+            aktuellesDatum,
+            alterWert,
+            neuerWert,
+            speichern
+        );
+
+    };
+
+    if (art === "Dienst" && dienst) {
+
+        const konflikt = findeDienstKonflikt(
+            dienst,
+            aktuellesDatum,
+            aktuellerFahrer
+        );
+
+        if (konflikt) {
+
+            zeigeKonflikt(
+                "Dienst bereits verplant",
+                "Dieser Dienst ist bereits bei " +
+                konflikt +
+                " eingeteilt.",
+                "Trotzdem fortfahren",
+                bestaetigen
+            );
+
+            return;
+        }
     }
 
-);
-
-        return;
-
-    }
-
-}
-
-await speicherePlanEintrag(
-    key,
-    art,
-    dienst,
-    fahrzeug,
-    alterEintrag
-);
+    bestaetigen();
 }
 /* ==========================
    OFFENE DIENSTE
 ========================== */
+let gespeicherteOffeneDienste = [];
+async function ladeGespeicherteOffeneDienste() {
+
+    const { data, error } =
+        await supabaseClient
+            .from("Offene_Dienste")
+            .select("datum, dienst");
+
+    if (error) {
+        console.log(error);
+
+        zeigeMeldung(
+            "Fehler beim Laden offener Dienste"
+        );
+
+        return;
+    }
+
+    gespeicherteOffeneDienste = data || [];
+
+}
 function offeneDiensteErmitteln() {
 
     const liste = [];
@@ -1103,10 +1448,9 @@ function offeneDiensteErmitteln() {
 
         }
 
-      if (
-    istAbwesenheit(
-        eintrag.art
-    )
+if (
+    istAbwesenheit(eintrag.art) ||
+    eintrag.art === "Leer"
 ) {
 
     if (
@@ -1141,12 +1485,16 @@ function offeneDiensteErmitteln() {
     }
 
 }
-          
-        else if (
-            eintrag.art === "Dienst" &&
-            wmEintrag &&
-            wmEintrag.dienst !== eintrag.dienst
-        ) {
+    else if (
+    eintrag.art === "Dienst" &&
+    wmEintrag?.dienst &&
+    wmEintrag.dienst !== eintrag.dienst &&
+    !istDienstVerplant(
+        wmEintrag.dienst,
+        datum
+    )
+)      
+     {
 
             liste.push({
                 datum: datum,
@@ -1210,6 +1558,25 @@ fehlzeiten.forEach(fehlzeit => {
         datum.setDate(datum.getDate() + 1);
     }
 });
+    // Gespeicherte offene Dienste ergänzen
+gespeicherteOffeneDienste.forEach(eintrag => {
+
+    if (
+        eintrag.dienst &&
+        !istDienstVerplant(
+            eintrag.dienst,
+            eintrag.datum
+        )
+    ) {
+
+        liste.push({
+            datum: eintrag.datum,
+            dienst: eintrag.dienst
+        });
+
+    }
+
+});
 const eindeutig = [];
 
 liste.forEach(eintrag => {
@@ -1240,38 +1607,195 @@ return eindeutig;
 function offeneDiensteAnzeigen() {
 
     const container =
-        document.getElementById(
-            "offeneDienste"
-        );
+        document.getElementById("offeneDienste");
 
     if (!container) return;
 
     container.innerHTML = "";
 
-    const liste =
-        offeneDiensteErmitteln();
+    const liste = offeneDiensteErmitteln();
 
-    for (let i = 0; i < liste.length; i++) {
+    liste.forEach(eintrag => {
+
+        const element =
+            document.createElement("div");
+
+        element.className = "offen";
+
+        element.draggable = true;
 
         const datumObj =
-            new Date(
-                liste[i].datum
-            );
+            new Date(eintrag.datum + "T00:00:00");
 
         const datumText =
-            datumObj.toLocaleDateString(
-                "de-DE"
+            datumObj.toLocaleDateString("de-DE");
+
+        const datumAnzeige =
+            document.createElement("div");
+
+        datumAnzeige.textContent = datumText;
+
+        const dienstAnzeige =
+            document.createElement("div");
+
+        dienstAnzeige.textContent = eintrag.dienst;
+
+        element.appendChild(datumAnzeige);
+        element.appendChild(dienstAnzeige);
+
+        element.addEventListener("dragstart", function(event) {
+
+            event.dataTransfer.setData(
+                "text/plain",
+                JSON.stringify({
+                    datum: eintrag.datum,
+                    dienst: eintrag.dienst
+                })
             );
 
-        container.innerHTML +=
-            "<div class='offen'>" +
-            datumText +
-            "<br>" +
-            liste[i].dienst +
-            "</div>";
+            event.dataTransfer.effectAllowed = "move";
+
+        });
+
+        container.appendChild(element);
+
+    });
+
+}
+let dragDropDaten = null;
+function dienstAblegen(event, fahrer, datum) {
+
+    event.preventDefault();
+    event.stopPropagation();
+
+    const datenText =
+        event.dataTransfer.getData("text/plain");
+
+    if (!datenText) return;
+
+    let daten;
+
+    try {
+        daten = JSON.parse(datenText);
+    } catch (error) {
+        zeigeMeldung("Ungültige Dienstdaten");
+        return;
     }
+
+    if (!daten.dienst || !daten.datum) {
+        return;
+    }
+
+    if (daten.datum !== datum) {
+        zeigeMeldung(
+            "Dienst gehört zu einem anderen Datum"
+        );
+        return;
+    }
+const key = getKey(fahrer, datum);
+
+const planEintrag = plan[key];
+
+const wochentag = [
+    "Sonntag",
+    "Montag",
+    "Dienstag",
+    "Mittwoch",
+    "Donnerstag",
+    "Freitag",
+    "Samstag"
+][new Date(datum + "T00:00:00").getDay()];
+
+const matrixEintrag = wochenmatrix.find(
+    w =>
+        w.fahrer === fahrer &&
+        w.wochentag === wochentag
+);
+
+let bestehenderDienst = "";
+
+if (planEintrag) {
+
+    if (planEintrag.art === "Dienst") {
+        bestehenderDienst = planEintrag.dienst || "";
+    }
+
+} else {
+
+    bestehenderDienst = matrixEintrag?.dienst || "";
+
 }
 
+console.log("Bestehender Dienst:", bestehenderDienst);
+ if (bestehenderDienst) {
+
+    dragDropDaten = {
+        fahrer: fahrer,
+        datum: datum,
+        dienst: daten.dienst,
+        bisherigerDienst: bestehenderDienst
+    };
+
+
+const bisherigesFahrzeug =
+    plan[key]?.fahrzeug ||
+    matrixEintrag?.fahrzeug ||
+    "";
+
+ladeDragDropFahrzeuge(bisherigesFahrzeug);
+
+document.getElementById("dragDropFahrzeugBereich")
+    .style.display = "block";
+    document.getElementById("dragDropInfo").textContent =
+        "Fahrer: " + fahrer +
+        " | Bisher: " + bestehenderDienst +
+        " | Neu: " + daten.dienst;
+
+    document.getElementById("dragDropOverlay")
+        .style.display = "flex";
+
+    return;
+}
+    console.log("Drag & Drop erkannt:", {
+        fahrer: fahrer,
+        datum: datum,
+        dienst: daten.dienst
+    });
+
+    zeigeMeldung(
+        "Dienst erkannt: " + daten.dienst
+    );
+}
+function dragDropAbbrechen() {
+
+    document.getElementById("dragDropOverlay")
+        .style.display = "none";
+
+    dragDropDaten = null;
+
+}
+function dragDropErsetzen() {
+
+    if (!dragDropDaten) {
+        return;
+    }
+const neuesFahrzeug =
+    document.getElementById("dragDropFahrzeug").value;
+
+console.log("Ausgewähltes Fahrzeug:", neuesFahrzeug);
+    console.log("Dienst ersetzen:", {
+        fahrer: dragDropDaten.fahrer,
+        datum: dragDropDaten.datum,
+        alterDienst: dragDropDaten.bisherigerDienst,
+        neuerDienst: dragDropDaten.dienst
+    });
+
+    zeigeMeldung(
+        "Dienst ersetzen vorbereitet"
+    );
+
+    dragDropAbbrechen();
+}
 /* ==========================
    MATRIX
 ========================== */
@@ -1512,7 +2036,7 @@ const datum =
         fahrzeug: eintrag?.fahrzeug || ""
     };
 }
-            const planEintrag =
+      const planEintrag =
     plan[
         getKey(
             fahrer.name,
@@ -1527,6 +2051,15 @@ const abwesenheit =
     );
 
 if (
+    planEintrag?.art === "Leer"
+) {
+    daten = {
+        art: "",
+        dienst: "",
+        fahrzeug: ""
+    };
+}
+else if (
     planEintrag?.art === "Frei"
 ) {
     daten = {
@@ -1544,7 +2077,7 @@ else if (
         dienst: daten.dienst,
         fahrzeug: daten.fahrzeug
     };
-}
+}  
             let text1 = "";
             let text2 = "";
             let klasse = "";
@@ -1666,16 +2199,22 @@ else if (
                 tagesKlasse = "sonntag";
             }
 
-            row +=
-                "<td class='zelle " +
-                klasse +
-                " " +
-                tagesKlasse +
-                "' onclick=\"zelleBearbeiten('" +
-                fahrer.name +
-                "','" +
-                datum +
-                "')\">" +
+          row +=
+    "<td class='zelle " +
+    klasse +
+    " " +
+    tagesKlasse +
+    "' ondragover=\"event.preventDefault()\"" +
+    " ondrop=\"dienstAblegen(event, '" +
+    fahrer.name +
+    "', '" +
+    datum +
+    "')\"" +
+    " onclick=\"zelleBearbeiten('" +
+    fahrer.name +
+    "','" +
+    datum +
+    "')\">" +
 
                 "<div class='dienst'>" +
                 text1 +
@@ -1701,37 +2240,32 @@ async function ladePlanung() {
     const { data, error } =
         await supabaseClient
             .from("Planung")
-            .select("*");
+            .select("*")
+            .order("id", {
+                ascending: true
+            });
 
     if (error) {
-
         console.log(error);
         return;
-
     }
 
     plan = {};
 
     data.forEach(eintrag => {
 
-        const key =
-            getKey(
-                eintrag.fahrer,
-                eintrag.datum
-            );
+        const key = getKey(
+            eintrag.fahrer,
+            eintrag.datum
+        );
 
-        plan[key] = {
-
-            art:
-                eintrag.art,
-
-            dienst:
-                eintrag.dienst || "",
-
-            fahrzeug:
-                eintrag.fahrzeug || ""
-
-        };
+plan[key] = {
+    id: eintrag.id,
+    art: eintrag.art,
+    dienst: eintrag.dienst || "",
+    fahrzeug: eintrag.fahrzeug || "",
+    updated_at: eintrag.updated_at
+};
 
     });
 
@@ -1740,7 +2274,7 @@ async function ladePlanung() {
    START
 ========================== */
 
-window.onload = async function () {
+async function initialisiereDienstplan() {
 
 const heute = new Date();
 
@@ -1770,6 +2304,7 @@ await ladeDienste();
 await ladeFahrzeuge();
 await ladeWochenmatrix();
 await ladePlanung();
+  await ladeGespeicherteOffeneDienste();  
 await ladeFehlzeiten(); 
 await ladeFahrer();
     fuelleStandorte();
@@ -2665,7 +3200,62 @@ if (konflikt) {
                 new Date(von)
             ) / 86400000
         ) + 1;
+const betroffeneDienste = [];
 
+const tag = new Date(von + "T00:00:00");
+const letzterTag = new Date(bis + "T00:00:00");
+
+while (tag <= letzterTag) {
+
+    const datum =
+        tag.getFullYear() + "-" +
+        String(tag.getMonth() + 1).padStart(2, "0") + "-" +
+        String(tag.getDate()).padStart(2, "0");
+
+    const wochentag = [
+        "Sonntag", "Montag", "Dienstag",
+        "Mittwoch", "Donnerstag",
+        "Freitag", "Samstag"
+    ][tag.getDay()];
+
+    const eintrag = plan[getKey(fahrer, datum)];
+
+    const matrix = wochenmatrix.find(
+        w =>
+            w.fahrer === fahrer &&
+            w.wochentag === wochentag
+    );
+
+    let dienst = "";
+
+    if (eintrag) {
+        if (eintrag.art === "Dienst") {
+            dienst = eintrag.dienst || "";
+        }
+    } else {
+        dienst = matrix?.dienst || "";
+    }
+
+    if (dienst) {
+        betroffeneDienste.push(
+            datum + " | " + dienst
+        );
+    }
+
+    tag.setDate(tag.getDate() + 1);
+}
+
+const bisherigeEinteilung =
+    betroffeneDienste.length > 0
+        ? betroffeneDienste.join("<br>")
+        : "Keine Dienste betroffen";
+
+bestaetigeDplAenderung(
+    fahrer,
+    von + " bis " + bis,
+    bisherigeEinteilung,
+    art,
+    async function () {
     const { error } =
         await supabaseClient
             .from("Fehlzeiten_Log")
@@ -2728,49 +3318,72 @@ ladePlan();
         "✅ Fehlzeit gespeichert"
     );
 
+    }
+);
 }
 async function fehlzeitLoeschen(id) {
-    const { data, error } = await supabaseClient
-        .from("Fehlzeiten_Log")
-        .delete()
-        .eq("id", id)
-        .select("id");
 
-    if (error) {
-        console.error("Fehlzeit konnte nicht gelöscht werden:", error);
-        zeigeMeldung("❌ Fehlzeit konnte nicht gelöscht werden");
+    const fehlzeit = fehlzeiten.find(
+        f => String(f.id) === String(id)
+    );
+
+    if (!fehlzeit) {
+        zeigeMeldung("Fehlzeit nicht gefunden");
         return;
     }
 
-    if (!data || data.length === 0) {
-        zeigeMeldung("❌ Fehlzeit wurde nicht gelöscht");
-        return;
-    }
+    bestaetigeDplAenderung(
+        fehlzeit.fahrer,
+        fehlzeit.von + " bis " + fehlzeit.bis,
+        fehlzeit.art,
+        "Fehlzeit aufheben",
 
-    await ladePlanung();
-    await ladeFehlzeiten();
-    ladePlan();
+        async function () {
 
-    // Die Liste im geöffneten Fenster sofort aktualisieren.
-    aktuelleAbwesenheiten();
+            const { data, error } = await supabaseClient
+                .from("Fehlzeiten_Log")
+                .update({
+                    status: "Aufgehoben"
+                })
+                .eq("id", id)
+                .eq("status", "Aktiv")
+                .select("id");
 
-    zeigeMeldung("✅ Fehlzeit gelöscht");
-}
-async function ausgewaehlteFehlzeitLoeschen() {
-    if (ausgewaehlteFehlzeitId === null) {
-        zeigeMeldung("⚠️ Bitte zuerst eine Fehlzeit auswählen");
-        return;
-    }
+            if (error) {
+                console.error(error);
+                zeigeMeldung(
+                    "❌ Fehlzeit konnte nicht aufgehoben werden"
+                );
+                return;
+            }
 
-    await fehlzeitLoeschen(ausgewaehlteFehlzeitId);
-    ausgewaehlteFehlzeitId = null;
+            if (!data || data.length === 0) {
+                zeigeMeldung(
+                    "❌ Keine aktive Fehlzeit gefunden"
+                );
+                return;
+            }
+
+            await ladePlanung();
+            await ladeFehlzeiten();
+
+            ladePlan();
+
+            aktuelleAbwesenheiten();
+
+            zeigeMeldung(
+                "✅ Fehlzeit aufgehoben"
+            );
+        }
+    );
 }
 async function ladeFehlzeiten() {
 
     const { data, error } =
         await supabaseClient
             .from("Fehlzeiten_Log")
-            .select("*");
+            .select("*")
+            .eq("status", "Aktiv");
 
     if (error) {
         console.log(error);
