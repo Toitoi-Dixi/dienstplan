@@ -119,29 +119,46 @@ function findeFehlzeit(fahrerName, datum) {
             fehlzeit.bis >= datum
     ) || null;
 }
-function findeDienstKonflikt(
-    dienst,
-    datum,
-    aktuellerFahrer
-) {
+function findeDienstKonflikt(dienst, datum, aktuellerFahrer) {
 
-    for (const key in plan) {
+    const wochentag = [
+        "Sonntag", "Montag", "Dienstag",
+        "Mittwoch", "Donnerstag",
+        "Freitag", "Samstag"
+    ][new Date(datum + "T00:00:00").getDay()];
 
-        const eintrag = plan[key];
+    for (const fahrer of fahrerStammdaten) {
 
-        const trenner = key.lastIndexOf("_");
+        if (fahrer.name === aktuellerFahrer) {
+            continue;
+        }
 
-        const fahrer = key.slice(0, trenner);
+        if (findeFehlzeit(fahrer.name, datum)) {
+            continue;
+        }
 
-        const planDatum = key.slice(trenner + 1);
+        const eintrag = plan[getKey(fahrer.name, datum)];
 
-        if (
-            fahrer !== aktuellerFahrer &&
-            planDatum === datum &&
-            eintrag.art === "Dienst" &&
-            eintrag.dienst === dienst
-        ) {
-            return fahrer;
+        if (eintrag) {
+
+            if (
+                eintrag.art === "Dienst" &&
+                eintrag.dienst === dienst
+            ) {
+                return fahrer.name;
+            }
+
+        } else {
+
+            const matrix = wochenmatrix.find(
+                w =>
+                    w.fahrer === fahrer.name &&
+                    w.wochentag === wochentag
+            );
+
+            if (matrix?.dienst === dienst) {
+                return fahrer.name;
+            }
         }
     }
 
@@ -151,7 +168,26 @@ function istDienstVerplant(
     dienst,
     datum
 ) {
+    // Aktive Zusatzdienste berücksichtigen
+const istZusatzdienst = aktiveZusatzdienste.some(z =>
+    z.datum === datum &&
+    z.dienst === dienst &&
+    z.status === "Aktiv"
+);
 
+if (istZusatzdienst) {
+    return true;
+}
+const istGeteilt = aktiveDienstteilungen.some(
+    teilung =>
+        teilung.datum === datum &&
+        teilung.dienst === dienst &&
+        teilung.status === "Aktiv"
+);
+
+if (istGeteilt) {
+    return true;
+}
     for (const key in plan) {
 
         const eintrag =
@@ -332,14 +368,67 @@ function konfliktFortfahren() {
 
 }
 
-function konfliktAbbrechen() {
+async function konfliktAbbrechen() {
+    if (zellenInfoBestaetigungOffen) {
+    zellenInfoBestaetigungOffen = false;
+    konfliktCallback = null;
+
+    document.getElementById("konfliktOverlay")
+        .style.display = "none";
+
+    document.getElementById("zellenInfoOverlay")
+        .style.display = "flex";
+
+    return;
+}
+if (teilungBestaetigungOffen) {
+    teilungBestaetigungOffen = false;
+konfliktCallback = null;
+    if (zusatzdienstAufhebenSperre) {
+    const sperre = zusatzdienstAufhebenSperre;
+    zusatzdienstAufhebenSperre = null;
+
+    await supabaseClient.rpc(
+        "dpl_zelle_freigeben",
+        {
+            p_fahrer: sperre.fahrer,
+            p_datum: sperre.datum
+        }
+    );
+}
+    document.getElementById("konfliktOverlay")
+        .style.display = "none";
+
+    await teilungSperrenFreigeben();
+
+    document.getElementById("dienstteilungOverlay")
+        .style.display = "flex";
+
+    return;
+}
 
     document.getElementById(
         "konfliktOverlay"
     ).style.display = "none";
 
     konfliktCallback = null;
+    if (kontextEntfernenAktiv) {
+    kontextEntfernenAktiv = false;
 
+    await supabaseClient.rpc(
+        "dpl_zelle_freigeben",
+        {
+            p_fahrer: aktuellerFahrer,
+            p_datum: aktuellesDatum
+        }
+    );
+}
+if (teilungSperren.length > 0) {
+    await teilungSperrenFreigeben();
+}
+    if (dragDropDaten) {
+        await dragDropAbbrechen();
+    }
 }
 /* ==========================
    FAHRER
@@ -893,6 +982,13 @@ document.getElementById(
    MODAL
 ========================== */
 let sperrIntervall = null;
+let teilungSperren = [];
+let teilungBestaetigungOffen = false;
+let kontextEntfernenAktiv = false;
+let zusatzdienstAufhebenSperre = null;
+let zellenInfoBestaetigungOffen = false;
+let teilungSperrIntervall = null;
+
 let urspruenglicherPlanStand = null;
 function starteSperrVerlaengerung(fahrer, datum) {
 
@@ -921,7 +1017,60 @@ function starteSperrVerlaengerung(fahrer, datum) {
 
     }, 120000);
 }
+function starteTeilungSperrVerlaengerung() {
+    if (teilungSperrIntervall !== null) {
+        clearInterval(teilungSperrIntervall);
+    }
 
+    teilungSperrIntervall = setInterval(async function () {
+        for (const sperre of teilungSperren) {
+            const { data, error } = await supabaseClient.rpc(
+                "dpl_zelle_sperren",
+                {
+                    p_fahrer: sperre.fahrer,
+                    p_datum: sperre.datum
+                }
+            );
+
+            if (error || data !== true) {
+                clearInterval(teilungSperrIntervall);
+                teilungSperrIntervall = null;
+
+                zeigeMeldung(
+                    "⚠️ Sperre der Dienstteilung konnte nicht verlängert werden"
+                );
+                break;
+            }
+        }
+    }, 120000);
+}
+async function teilungSperrenFreigeben() {
+
+    if (teilungSperrIntervall !== null) {
+        clearInterval(teilungSperrIntervall);
+        teilungSperrIntervall = null;
+    }
+
+    const sperren = [...teilungSperren];
+    teilungSperren = [];
+
+    for (const sperre of sperren) {
+        const { error } = await supabaseClient.rpc(
+            "dpl_zelle_freigeben",
+            {
+                p_fahrer: sperre.fahrer,
+                p_datum: sperre.datum
+            }
+        );
+
+        if (error) {
+            console.error(
+                "Dienstteilung: Sperre konnte nicht freigegeben werden",
+                error
+            );
+        }
+    }
+}
 async function zelleBearbeiten(name, datum) {
     const { data: sperreErhalten, error: sperrFehler } =
         await supabaseClient.rpc("dpl_zelle_sperren", {
@@ -964,9 +1113,26 @@ if (!sperreErhalten) {
    starteSperrVerlaengerung(name, datum); 
 await ladeDienste();
     const k = getKey(name, datum);
+const wochentagMatrix = [
+    "Sonntag",
+    "Montag",
+    "Dienstag",
+    "Mittwoch",
+    "Donnerstag",
+    "Freitag",
+    "Samstag"
+][new Date(datum + "T00:00:00").getDay()];
+
+const matrixStand = wochenmatrix.find(
+    w =>
+        w.fahrer === name &&
+        w.wochentag === wochentagMatrix
+);
+
 urspruenglicherPlanStand = {
     id: plan[k]?.id || null,
-    updated_at: plan[k]?.updated_at || null
+    updated_at: plan[k]?.updated_at || null,
+    matrix_updated_at: matrixStand?.updated_at || null
 };
     const stamm =
         findeStammdaten(name);
@@ -1071,6 +1237,301 @@ function artGeaendert() {
     }
 
 }
+function zellenInfoZaehlen() {
+    const text =
+        document.getElementById("zellenInfoText").value;
+
+    document.getElementById("zellenInfoZaehler")
+        .textContent = text.length + " / 500";
+}
+async function zellenInfoOeffnen() {
+    document.getElementById("zellenKontextmenue")
+        .style.display = "none";
+
+    const fahrer = aktuellerFahrer;
+    const datum = aktuellesDatum;
+
+    const { data, error } = await supabaseClient
+        .from("DPL_Zelleninfo")
+        .select("info")
+        .eq("fahrer", fahrer)
+        .eq("datum", datum)
+        .maybeSingle();
+
+    if (error) {
+        console.error(error);
+        zeigeMeldung("❌ Zellinformation konnte nicht geladen werden");
+        return;
+    }
+
+    document.getElementById("zellenInfoTitel")
+        .textContent = fahrer + " | " + datum;
+
+    document.getElementById("zellenInfoText")
+        .value = data?.info || "";
+
+    zellenInfoZaehlen();
+
+    document.getElementById("zellenInfoOverlay")
+        .style.display = "flex";
+}
+function zellenInfoSchliessen() {
+    document.getElementById("zellenInfoOverlay")
+        .style.display = "none";
+}
+async function zellenInfoSpeichern() {
+    const fahrer = aktuellerFahrer;
+    const datum = aktuellesDatum;
+
+    const info = document
+        .getElementById("zellenInfoText")
+        .value.trim();
+
+    if (info.length > 500) {
+        zeigeMeldung("⚠️ Maximal 500 Zeichen erlaubt");
+        return;
+    }
+document.getElementById("zellenInfoOverlay")
+    .style.display = "none";
+    zellenInfoBestaetigungOffen = true;
+ bestaetigeDplAenderung(
+    fahrer,
+    datum,
+    "Bisherige Zellinformation",
+    "Zellinformation speichern (" + info.length + " Zeichen)",
+  async function () {
+      zellenInfoBestaetigungOffen = false;
+    try {
+        const { error } = await supabaseClient
+            .from("DPL_Zelleninfo")
+            .upsert(
+                {
+                    fahrer: fahrer,
+                    datum: datum,
+                    info: info,
+                    updated_at: new Date().toISOString()
+                },
+                {
+                    onConflict: "fahrer,datum"
+                }
+            );
+
+        if (error) throw error;
+await ladeZellenInformationen();
+ladePlan();
+        zellenInfoSchliessen();
+
+        zeigeMeldung("✅ Zellinformation gespeichert");
+
+  } catch (error) {
+    console.error(error);
+
+    document.getElementById("zellenInfoOverlay")
+        .style.display = "flex";
+
+    zeigeMeldung(
+        "❌ Zellinformation konnte nicht gespeichert werden"
+    );
+}
+
+}
+);
+}
+
+function zellenKontextmenueOeffnen(event, fahrer, datum) {
+    event.preventDefault();
+    event.stopPropagation();
+// Alte Zusatzdienst-Auswahlliste entfernen
+const alteZusatzListe =
+    document.getElementById("zusatzdienstAuswahl");
+
+if (alteZusatzListe) {
+    alteZusatzListe.remove();
+}
+    aktuellerFahrer = fahrer;
+    aktuellesDatum = datum;
+const teilung = aktiveDienstteilungen.find(t =>
+    t.datum === datum &&
+    t.status === "Aktiv" &&
+    (t.fahrer1 === fahrer || t.fahrer2 === fahrer)
+);
+
+const teilungButton =
+    document.getElementById("kontextTeilungAufheben");
+
+teilungButton.style.display =
+    teilung ? "block" : "none";
+    const hatZusatzdienst = aktiveZusatzdienste.some(z =>
+    z.fahrer === fahrer &&
+    z.datum === datum &&
+    z.status === "Aktiv"
+);
+
+const zusatzButton =
+    document.getElementById("kontextZusatzdienstEntfernen");
+
+if (zusatzButton) {
+    zusatzButton.style.display =
+        hatZusatzdienst ? "block" : "none";
+}
+    const menue = document.getElementById("zellenKontextmenue");
+
+    menue.style.left = Math.min(
+        event.clientX,
+        window.innerWidth - 220
+    ) + "px";
+
+    menue.style.top = Math.min(
+        event.clientY,
+        window.innerHeight - 60
+    ) + "px";
+
+    menue.style.display = "block";
+}
+function kontextZusatzdienstAuswaehlen() {
+    const zusatzdienste = aktiveZusatzdienste.filter(z =>
+        z.fahrer === aktuellerFahrer &&
+        z.datum === aktuellesDatum &&
+        z.status === "Aktiv"
+    );
+
+    if (zusatzdienste.length === 0) {
+        zeigeMeldung("❌ Kein aktiver Zusatzdienst vorhanden");
+        return;
+    }
+async function kontextZusatzdienstAufheben(zusatz) {
+    if (!zusatz || zusatz.status !== "Aktiv") {
+        zeigeMeldung("❌ Kein aktiver Zusatzdienst ausgewählt");
+        return;
+    }
+
+    const { data, error } = await supabaseClient.rpc(
+        "dpl_zelle_sperren",
+        {
+            p_fahrer: zusatz.fahrer,
+            p_datum: zusatz.datum
+        }
+    );
+
+    if (error || data !== true) {
+        zeigeMeldung("🔒 Fahrerzelle ist bereits gesperrt");
+        return;
+    }
+zusatzdienstAufhebenSperre = {
+    fahrer: zusatz.fahrer,
+    datum: zusatz.datum
+};
+    bestaetigeDplAenderung(
+    zusatz.fahrer,
+    zusatz.datum,
+    "➕ Zusatzdienst: " + zusatz.dienst,
+    "Zusatzdienst aufheben: " + zusatz.dienst +
+        "<br>Dienst wird wieder offen",
+    async function () {
+        try {
+            const { error } = await supabaseClient.rpc(
+                "dpl_zusatzdienst_aufheben",
+                {
+                    p_zusatzdienst_id: zusatz.id
+                }
+            );
+
+            if (error) throw error;
+
+            await ladePlanung();
+            await ladeGespeicherteOffeneDienste();
+            await ladeAktiveZusatzdienste();
+
+            ladePlan();
+            offeneDiensteAnzeigen();
+
+            zeigeMeldung("✅ Zusatzdienst aufgehoben");
+
+        } catch (error) {
+            console.error(error);
+            zeigeMeldung("❌ Zusatzdienst konnte nicht aufgehoben werden");
+
+    } finally {
+    try {
+        const { error: freigabeFehler } =
+            await supabaseClient.rpc(
+                "dpl_zelle_freigeben",
+                {
+                    p_fahrer: zusatz.fahrer,
+                    p_datum: zusatz.datum
+                }
+            );
+
+        if (freigabeFehler) {
+            console.error(
+                "Zusatzdienst-Sperre konnte nicht freigegeben werden:",
+                freigabeFehler
+            );
+        }
+    } finally {
+        zusatzdienstAufhebenSperre = null;
+    }
+        }   
+    }
+);
+}
+    const menue = document.getElementById("zellenKontextmenue");
+
+    const alteListe =
+    document.getElementById("zusatzdienstAuswahl");
+
+if (alteListe) {
+    alteListe.remove();
+}
+
+const liste = document.createElement("div");
+liste.id = "zusatzdienstAuswahl";
+
+liste.style.borderTop = "1px solid #ccc";
+liste.style.marginTop = "6px";
+liste.style.paddingTop = "6px";
+
+menue.appendChild(liste);
+
+    zusatzdienste.forEach(z => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = "🗑️ " + z.dienst;
+        button.style.display = "block";
+
+  button.onclick = function () {
+    menue.style.display = "none";
+    kontextZusatzdienstAufheben(z);
+};
+     liste.appendChild(button);
+    });
+}
+async function kontextEintragEntfernen() {
+    document.getElementById("zellenKontextmenue")
+        .style.display = "none";
+
+    const { data, error } = await supabaseClient.rpc(
+        "dpl_zelle_sperren",
+        {
+            p_fahrer: aktuellerFahrer,
+            p_datum: aktuellesDatum
+        }
+    );
+
+    if (error || data !== true) {
+        zeigeMeldung("🔒 Diese Zelle wird bereits bearbeitet");
+        return;
+    }
+kontextEntfernenAktiv = true;
+    entferneEintrag();
+}
+document.addEventListener("click", function (event) {
+    const menue = document.getElementById("zellenKontextmenue");
+
+    if (menue && !menue.contains(event.target)) {
+        menue.style.display = "none";
+    }
+});
 function entferneEintrag() {
 
     const key = getKey(
@@ -1090,6 +1551,7 @@ function entferneEintrag() {
         "Entfernen",
 
         async function () {
+            try {
 const { data: hatSperre, error: sperrFehler } =
     await supabaseClient.rpc("dpl_hat_sperre", {
         p_fahrer: aktuellerFahrer,
@@ -1171,8 +1633,91 @@ const error = ergebnis.error;
                     : "✅ Eintrag entfernt"
             );
 
+            } finally {
+                if (kontextEntfernenAktiv) {
+                    kontextEntfernenAktiv = false;
+
+                    const { error } = await supabaseClient.rpc(
+                        "dpl_zelle_freigeben",
+                        {
+                            p_fahrer: aktuellerFahrer,
+                            p_datum: aktuellesDatum
+                        }
+                    );
+
+                    if (error) {
+                        console.error(
+                            "Sperre konnte nicht freigegeben werden:",
+                            error
+                        );
+                    }
+                }
+            }
         }
     );
+}
+async function kontextDienstteilungAufheben() {
+    document.getElementById("zellenKontextmenue")
+        .style.display = "none";
+
+    const teilung = aktiveDienstteilungen.find(t =>
+        t.datum === aktuellesDatum &&
+        t.status === "Aktiv" &&
+        (
+            t.fahrer1 === aktuellerFahrer ||
+            t.fahrer2 === aktuellerFahrer
+        )
+    );
+
+    if (!teilung) {
+        zeigeMeldung("❌ Keine aktive Dienstteilung gefunden");
+        return;
+    }
+
+   const sperrenErfolgreich = await teilungSperrenSetzen(
+    teilung.fahrer1,
+    teilung.fahrer2,
+    teilung.datum
+);
+
+if (!sperrenErfolgreich) {
+    return;
+}
+
+ bestaetigeDplAenderung(
+    teilung.fahrer1 + " / " + teilung.fahrer2,
+    teilung.datum,
+    "✂️ Geteilter Dienst: " + teilung.dienst,
+    "Teilung aufheben: " + teilung.dienst +
+        "<br>Vollständiger Dienst wird wieder offen",
+    async function () {
+        try {
+            const { error } = await supabaseClient.rpc(
+                "dpl_dienstteilung_aufheben",
+                {
+                    p_teilung_id: teilung.id
+                }
+            );
+
+            if (error) throw error;
+
+            await ladePlanung();
+            await ladeGespeicherteOffeneDienste();
+            await ladeAktiveDienstteilungen();
+
+            ladePlan();
+            offeneDiensteAnzeigen();
+            zeigeMeldung("✅ Dienstteilung aufgehoben");
+
+        } catch (error) {
+            console.error(error);
+            zeigeMeldung("❌ Dienstteilung konnte nicht aufgehoben werden");
+
+        } finally {
+            await teilungSperrenFreigeben();
+        }
+    }
+);
 }
 async function pruefePlanStand() {
 
@@ -1243,7 +1788,43 @@ if (!planStandAktuell) {
         dienst: dienst || alterEintrag?.dienst || "",
         fahrzeug: fahrzeug || alterEintrag?.fahrzeug || ""
     };
+if (
+    art === "Dienst" &&
+    dienst &&
+    alterEintrag?.art === "Dienst" &&
+    alterEintrag.dienst !== dienst
+) {
 
+    const { error } = await supabaseClient.rpc(
+        "dpl_aenderung_speichern",
+        {
+            p_fahrer: aktuellerFahrer,
+            p_datum: aktuellesDatum,
+            p_neuer_dienst: dienst,
+            p_fahrzeug: fahrzeug,
+            p_plan_id: urspruenglicherPlanStand?.id || null,
+            p_plan_updated_at:
+                urspruenglicherPlanStand?.updated_at || null,
+            p_matrix_updated_at:
+                urspruenglicherPlanStand?.matrix_updated_at || null
+        }
+    );
+
+    if (error) {
+        console.error(error);
+        zeigeMeldung("❌ Dienstwechsel konnte nicht gespeichert werden");
+        return;
+    }
+
+    await ladePlanung();
+    await ladeGespeicherteOffeneDienste();
+
+    await schliessenModal();
+    ladePlan();
+
+    zeigeMeldung("✅ Dienstwechsel gespeichert");
+    return;
+}
     let ergebnis;
 
     if (alterEintrag?.id) {
@@ -1311,19 +1892,17 @@ async function speichernZelle() {
 
     const alterEintrag = plan[key];
 
-    const alterWert =
-        (alterEintrag?.art || "Leer") +
-        " | " +
-        (alterEintrag?.dienst || "") +
-        " | Fahrzeug: " +
-        (alterEintrag?.fahrzeug || "");
+   const alterWert =
+    alterEintrag?.art === "Dienst"
+        ? "Dienst: " + (alterEintrag.dienst || "") +
+          " | Fahrzeug: " + (alterEintrag.fahrzeug || "")
+        : (alterEintrag?.art || "Leer");
 
-    const neuerWert =
-        art +
-        " | " +
-        dienst +
-        " | Fahrzeug: " +
-        fahrzeug;
+const neuerWert =
+    art === "Dienst"
+        ? "Dienst: " + dienst +
+          " | Fahrzeug: " + fahrzeug
+        : art;
 
     if (alterWert === neuerWert) {
         zeigeMeldung("Keine Änderung vorhanden");
@@ -1383,6 +1962,58 @@ async function speichernZelle() {
    OFFENE DIENSTE
 ========================== */
 let gespeicherteOffeneDienste = [];
+let aktiveDienstteilungen = [];
+let aktiveZusatzdienste = [];
+let zellenInformationen = [];
+
+async function ladeZellenInformationen() {
+    const { data, error } = await supabaseClient
+        .from("DPL_Zelleninfo")
+        .select("fahrer, datum, info");
+
+    if (error) {
+        console.error(
+            "Fehler beim Laden der Zellinformationen:",
+            error
+        );
+        return;
+    }
+
+    zellenInformationen = data || [];
+}
+async function ladeAktiveZusatzdienste() {
+    const { data, error } = await supabaseClient
+        .from("DPL_Zusatzdienste")
+        .select("*")
+        .eq("status", "Aktiv");
+
+    if (error) {
+        console.error(
+            "Fehler beim Laden der Zusatzdienste:",
+            error
+        );
+        return;
+    }
+
+    aktiveZusatzdienste = data || [];
+}
+async function ladeAktiveDienstteilungen() {
+
+    const { data, error } = await supabaseClient
+        .from("Dienstteilungen")
+        .select("*")
+        .eq("status", "Aktiv");
+
+    if (error) {
+        console.error(
+            "Fehler beim Laden der Dienstteilungen:",
+            error
+        );
+        return;
+    }
+
+    aktiveDienstteilungen = data || [];
+}
 async function ladeGespeicherteOffeneDienste() {
 
     const { data, error } =
@@ -1663,11 +2294,26 @@ function offeneDiensteAnzeigen() {
 
 }
 let dragDropDaten = null;
-function dienstAblegen(event, fahrer, datum) {
+async function dienstAblegen(event, fahrer, datum) {
 
     event.preventDefault();
     event.stopPropagation();
-
+if (
+    document.getElementById("modalOverlay").style.display === "flex"
+) {
+    zeigeMeldung(
+        "⚠️ Bitte zuerst die geöffnete Zellenbearbeitung schließen"
+    );
+    return;
+}
+    if (
+    document.getElementById("dragDropOverlay").style.display === "flex"
+) {
+    zeigeMeldung(
+        "⚠️ Bitte zuerst die aktuelle Dienstzuweisung abschließen"
+    );
+    return;
+}
     const datenText =
         event.dataTransfer.getData("text/plain");
 
@@ -1711,7 +2357,15 @@ const matrixEintrag = wochenmatrix.find(
         w.fahrer === fahrer &&
         w.wochentag === wochentag
 );
+const aktuelleFehlzeit =
+    findeFehlzeit(fahrer, datum);
 
+const istFrei =
+    planEintrag?.art === "Frei";
+
+const istAbwesend =
+    aktuelleFehlzeit !== null &&
+    aktuelleFehlzeit !== undefined;
 let bestehenderDienst = "";
 
 if (planEintrag) {
@@ -1725,16 +2379,74 @@ if (planEintrag) {
     bestehenderDienst = matrixEintrag?.dienst || "";
 
 }
-
 console.log("Bestehender Dienst:", bestehenderDienst);
- if (bestehenderDienst) {
+  if (istAbwesend && !istFrei) {
 
-    dragDropDaten = {
+    const { data: sperreErhalten, error: sperrFehler } =
+        await supabaseClient.rpc("dpl_zelle_sperren", {
+            p_fahrer: fahrer,
+            p_datum: datum
+        });
+
+    if (sperrFehler || sperreErhalten !== true) {
+        zeigeMeldung(
+            "🔒 Diese Zelle wird bereits bearbeitet"
+        );
+        return;
+    }
+           dragDropDaten = {
         fahrer: fahrer,
         datum: datum,
         dienst: daten.dienst,
-        bisherigerDienst: bestehenderDienst
+        fehlzeit_id: aktuelleFehlzeit?.id || null,
+        plan_id: planEintrag?.id || null,
+        plan_updated_at: planEintrag?.updated_at || null,
+        matrix_updated_at: matrixEintrag?.updated_at || null
     };
+
+    starteSperrVerlaengerung(fahrer, datum);
+
+    zeigeKonflikt(
+        "Bestehende Einteilung",
+        "Der Fahrer hat bereits " +
+        (istAbwesend ? aktuelleFehlzeit.art : "Frei") +
+        ". Möchtest du die Zuweisung prüfen?",
+        "Weiter",
+        function () {
+            zeigeMeldung(
+                "Zuweisung bei Frei oder Abwesenheit wird vorbereitet"
+            );
+        }
+    );
+
+    return;
+}  
+ if (bestehenderDienst && !istFrei) {
+const { data: sperreErhalten, error: sperrFehler } =
+    await supabaseClient.rpc("dpl_zelle_sperren", {
+        p_fahrer: fahrer,
+        p_datum: datum
+    });
+
+if (sperrFehler || sperreErhalten !== true) {
+    console.error("Drag & Drop Sperrprüfung:", sperrFehler);
+
+    zeigeMeldung(
+        "🔒 Diese Zelle wird bereits bearbeitet"
+    );
+
+    return;
+}
+     starteSperrVerlaengerung(fahrer, datum);
+dragDropDaten = {
+    fahrer: fahrer,
+    datum: datum,
+    dienst: daten.dienst,
+    bisherigerDienst: bestehenderDienst,
+    plan_id: planEintrag?.id || null,
+    plan_updated_at: planEintrag?.updated_at || null,
+    matrix_updated_at: matrixEintrag?.updated_at || null
+};
 
 
 const bisherigesFahrzeug =
@@ -1756,45 +2468,260 @@ document.getElementById("dragDropFahrzeugBereich")
 
     return;
 }
-    console.log("Drag & Drop erkannt:", {
-        fahrer: fahrer,
-        datum: datum,
-        dienst: daten.dienst
+
+const { data: sperreLeer, error: fehlerLeer } =
+    await supabaseClient.rpc("dpl_zelle_sperren", {
+        p_fahrer: fahrer,
+        p_datum: datum
     });
 
-    zeigeMeldung(
-        "Dienst erkannt: " + daten.dienst
-    );
-}
-function dragDropAbbrechen() {
+if (fehlerLeer || sperreLeer !== true) {
+    console.error("Sperrprüfung:", fehlerLeer);
 
+    zeigeMeldung(
+        "🔒 Diese Zelle wird bereits bearbeitet"
+    );
+
+    return;
+}
+    dragDropDaten = {
+    fahrer: fahrer,
+    datum: datum,
+    dienst: daten.dienst
+};
+
+starteSperrVerlaengerung(fahrer, datum);
+    const leerZellenDaten = {
+    fahrer: fahrer,
+    datum: datum,
+    dienst: daten.dienst,
+    plan_id: planEintrag?.id || null,
+    plan_updated_at: planEintrag?.updated_at || null,
+    matrix_updated_at: matrixEintrag?.updated_at || null
+};
+bestaetigeDplAenderung(
+    fahrer,
+    datum,
+    istFrei ? "Frei" : "Leer",
+    "Dienst: " + daten.dienst + " | Fahrzeug: -",
+    async function () {
+
+        try {
+            const { error } = await supabaseClient.rpc(
+                "dpl_aenderung_speichern",
+                {
+                    p_fahrer: leerZellenDaten.fahrer,
+                    p_datum: leerZellenDaten.datum,
+                    p_neuer_dienst: leerZellenDaten.dienst,
+                    p_fahrzeug: "",
+                    p_plan_id: leerZellenDaten.plan_id,
+                    p_plan_updated_at: leerZellenDaten.plan_updated_at,
+                    p_matrix_updated_at: leerZellenDaten.matrix_updated_at
+                }
+            );
+
+            if (error) {
+                console.error(error);
+                zeigeMeldung("❌ Dienst konnte nicht zugewiesen werden");
+                return;
+            }
+
+            await ladePlanung();
+            await ladeGespeicherteOffeneDienste();
+            await ladeAktiveDienstteilungen();
+            ladePlan();
+
+            zeigeMeldung("✅ Dienst zugewiesen");
+
+        } catch (error) {
+            console.error(error);
+            zeigeMeldung("❌ Fehler bei der Dienstzuweisung");
+
+        } finally {
+            if (sperrIntervall !== null) {
+                clearInterval(sperrIntervall);
+                sperrIntervall = null;
+            }
+
+            await supabaseClient.rpc(
+                "dpl_zelle_freigeben",
+                {
+                    p_fahrer: fahrer,
+                    p_datum: datum
+                }
+            );
+
+            dragDropDaten = null;
+        }
+    }
+);
+}
+
+async function dragDropAbbrechen() {
+if (sperrIntervall !== null) {
+    clearInterval(sperrIntervall);
+    sperrIntervall = null;
+}
     document.getElementById("dragDropOverlay")
         .style.display = "none";
 
+    if (dragDropDaten) {
+
+        const { error } = await supabaseClient.rpc(
+            "dpl_zelle_freigeben",
+            {
+                p_fahrer: dragDropDaten.fahrer,
+                p_datum: dragDropDaten.datum
+            }
+        );
+
+        if (error) {
+            console.error(
+                "Drag & Drop Sperre konnte nicht freigegeben werden:",
+                error
+            );
+        }
+    }
+
     dragDropDaten = null;
-
 }
-function dragDropErsetzen() {
-
+async function dragDropErsetzen() {
     if (!dragDropDaten) {
         return;
     }
-const neuesFahrzeug =
-    document.getElementById("dragDropFahrzeug").value;
 
-console.log("Ausgewähltes Fahrzeug:", neuesFahrzeug);
-    console.log("Dienst ersetzen:", {
-        fahrer: dragDropDaten.fahrer,
-        datum: dragDropDaten.datum,
-        alterDienst: dragDropDaten.bisherigerDienst,
-        neuerDienst: dragDropDaten.dienst
-    });
+    const daten = { ...dragDropDaten };
 
-    zeigeMeldung(
-        "Dienst ersetzen vorbereitet"
+    const neuesFahrzeug =
+        document.getElementById("dragDropFahrzeug").value;
+
+    // Drag-&-Drop-Fenster ausblenden
+    document.getElementById("dragDropOverlay")
+        .style.display = "none";
+
+    // Sicherheitsabfrage anzeigen
+    bestaetigeDplAenderung(
+        daten.fahrer,
+        daten.datum,
+        "Dienst: " + (daten.bisherigerDienst || "Leer"),
+        "Dienst: " + daten.dienst +
+            " | Fahrzeug: " + (neuesFahrzeug || "-"),
+
+        async function () {
+            try {
+                const { error } = await supabaseClient.rpc(
+                    "dpl_aenderung_speichern",
+                    {
+                        p_fahrer: daten.fahrer,
+                        p_datum: daten.datum,
+                        p_neuer_dienst: daten.dienst,
+                        p_fahrzeug: neuesFahrzeug,
+                        p_plan_id: daten.plan_id,
+                        p_plan_updated_at: daten.plan_updated_at,
+                        p_matrix_updated_at: daten.matrix_updated_at
+                    }
+                );
+
+                if (error) {
+                    throw error;
+                }
+
+                await ladePlanung();
+                await ladeGespeicherteOffeneDienste();
+                await ladeAktiveDienstteilungen();
+                await ladeAktiveZusatzdienste();
+
+                ladePlan();
+                offeneDiensteAnzeigen();
+
+                zeigeMeldung("✅ Dienstwechsel gespeichert");
+
+            } catch (error) {
+                console.error(error);
+
+                zeigeMeldung(
+                    "❌ Dienstwechsel konnte nicht gespeichert werden"
+                );
+
+            } finally {
+                await dragDropAbbrechen();
+            }
+        }
     );
+}
+async function dragDropZusaetzlich() {
+    if (!dragDropDaten) {
+        zeigeMeldung("❌ Kein Dienst ausgewählt");
+        return;
+    }
 
-    dragDropAbbrechen();
+    const daten = { ...dragDropDaten };
+
+    const fahrzeug =
+        document.getElementById("dragDropFahrzeug").value;
+document.getElementById("dragDropOverlay")
+    .style.display = "none";
+    bestaetigeDplAenderung(
+        daten.fahrer,
+        daten.datum,
+        "Bestehender Dienst bleibt erhalten",
+        "Zusätzlicher Dienst: " + daten.dienst,
+        async function () {
+            try {
+                const { error } = await supabaseClient.rpc(
+                    "dpl_zusatzdienst_speichern",
+                    {
+                        p_fahrer: daten.fahrer,
+                        p_datum: daten.datum,
+                        p_dienst: daten.dienst,
+                        p_fahrzeug: fahrzeug
+                    }
+                );
+
+           if (error) throw error;
+
+await ladePlanung();
+await ladeGespeicherteOffeneDienste();
+await ladeAktiveDienstteilungen();
+await ladeAktiveZusatzdienste();
+ladePlan();
+offeneDiensteAnzeigen();
+
+zeigeMeldung("✅ Zusatzdienst gespeichert");   
+
+            } catch (error) {
+                console.error(error);
+                zeigeMeldung(
+                    "❌ Zusatzdienst konnte nicht gespeichert werden"
+                );
+
+            } finally {
+                await dragDropAbbrechen();
+            }
+        }
+    );
+}
+async function dragDropTeilen() {
+    if (!dragDropDaten) {
+        zeigeMeldung("Kein Dienst ausgewählt");
+        return;
+    }
+if (sperrIntervall !== null) {
+    clearInterval(sperrIntervall);
+    sperrIntervall = null;
+}
+    document.getElementById("teilungDatum").value =
+        dragDropDaten.datum;
+teilungSperren = [{
+    fahrer: dragDropDaten.fahrer,
+    datum: dragDropDaten.datum
+}];
+
+starteTeilungSperrVerlaengerung();
+    dienstteilungOeffnen();
+
+    document.getElementById("dragDropOverlay")
+        .style.display = "none";
 }
 /* ==========================
    MATRIX
@@ -1913,9 +2840,11 @@ header +=
     "'>" +
  
     wd +
-    "<br>" +
-    tag.getDate() +
-    "</th>";    
+"<br>" +
+String(tag.getDate()).padStart(2, "0") +
+"." +
+String(tag.getMonth() + 1).padStart(2, "0") +
+"</th>";
     }
 
     header += "</tr>";
@@ -2050,34 +2979,33 @@ const abwesenheit =
         datum
     );
 
-if (
-    planEintrag?.art === "Leer"
-) {
+if (abwesenheit) {
+
+    daten = {
+        art: abwesenheit.art,
+        dienst: daten.dienst || "",
+        fahrzeug: daten.fahrzeug || ""
+    };
+
+}
+else if (planEintrag?.art === "Leer") {
+
     daten = {
         art: "",
         dienst: "",
         fahrzeug: ""
     };
+
 }
-else if (
-    planEintrag?.art === "Frei"
-) {
+else if (planEintrag?.art === "Frei") {
+
     daten = {
         art: "Frei",
         dienst: "",
         fahrzeug: ""
     };
+
 }
-else if (
-    abwesenheit &&
-    daten.art === "Dienst"
-) {
-    daten = {
-        art: abwesenheit.art,
-        dienst: daten.dienst,
-        fahrzeug: daten.fahrzeug
-    };
-}  
             let text1 = "";
             let text2 = "";
             let klasse = "";
@@ -2097,7 +3025,19 @@ else if (
 else {
      
     text1 = daten.dienst;
+// Reservedienst in der Fahrerzelle kennzeichnen
+const istReserve = dienste.some(d =>
+    d.bezeichnung === daten.dienst &&
+    d.status === "Reserve"
+);
 
+if (istReserve) {
+    text1 =
+        "<span style='font-size:11px; color:#b8860b;'>" +
+        "🟡 Reserve" +
+        "</span><br>" +
+        text1;
+}
     if (!daten.fahrzeug) {
 
         text2 = "";
@@ -2114,7 +3054,8 @@ else {
                         daten.fahrzeug
                     )
             );
-if (!fahrzeug) {
+
+    if (!fahrzeug) {
 
    text2 =
     "<span class='warnung'>" +
@@ -2140,7 +3081,8 @@ else if (
 
    text2 =
     "<span class='warnung'>" +
-    "⚠ Werkstatt" +
+    "⚠ Werkstatt - " +
+       fahrzeug.kennzeichen + 
     "</span>";
 
 }
@@ -2178,18 +3120,80 @@ else if (
 
 
         }
-        else {
-
-            text2 =
-                daten.fahrzeug;
-
-        }
+ else {
+    text2 =
+        fahrzeug.kennzeichen +
+        " | " +
+        fahrzeug.interne_ID;
+}
 
     }
 
 }
+const teilung = aktiveDienstteilungen.find(t =>
+    t.datum === datum &&
+    (t.fahrer1 === fahrer.name ||
+     t.fahrer2 === fahrer.name)
+);
 
-            let tagesKlasse = "";
+if (teilung) {
+    const istReserveTeilung = dienste.some(d =>
+    d.bezeichnung === teilung.dienst &&
+    d.status === "Reserve"
+);
+
+const reserveTeilungText = istReserveTeilung
+    ? "🟡 Reserve | "
+    : "";
+    const geteilterDienst =
+        "<div style='font-size:11px; font-weight:normal;'>" +
+   "✂️ + " + reserveTeilungText + "Geteilter Dienst" +
+        "</div>" +
+        "<div style='font-size:12px;'>" +
+        teilung.dienst +
+        "</div>";
+
+    if (text1 && text1 !== teilung.dienst) {
+        text1 += "<br>" + geteilterDienst;
+    } else {
+        text1 = geteilterDienst;
+    }
+}
+const zusatzdienste = aktiveZusatzdienste.filter(z =>
+    z.fahrer === fahrer.name &&
+    z.datum === datum &&
+    z.status === "Aktiv"
+);
+
+zusatzdienste.forEach(z => {
+    const istReserveZusatz = dienste.some(d =>
+    d.bezeichnung === z.dienst &&
+    d.status === "Reserve"
+);
+
+const reserveText = istReserveZusatz
+    ? "🟡 Reserve | "
+    : "";
+    text1 +=
+        "<div style='font-size:11px; margin-top:4px;'>" +
+        "➕ " + reserveText + "Zusatzdienst" +
+        "</div>" +
+        "<div style='font-size:12px;'>" +
+        z.dienst +
+        "</div>";
+});
+          // Prüfen, ob die Fahrerzelle eine Information enthält
+const hatZellenInfo = zellenInformationen.some(z =>
+    z.fahrer === fahrer.name &&
+    z.datum === datum &&
+    z.info &&
+    z.info.trim() !== ""
+);
+
+const infoSymbol = hatZellenInfo
+    ? "<span style='color:red; font-size:14px; font-weight:bold;' title='Zellinformation vorhanden'>ⓘ</span>"
+    : "";
+ let tagesKlasse = "";
 
             if (tag.getDay() === 6) {
                 tagesKlasse = "samstag";
@@ -2210,15 +3214,25 @@ else if (
     "', '" +
     datum +
     "')\"" +
+       " oncontextmenu=\"zellenKontextmenueOeffnen(event, '" +
+fahrer.name +
+"', '" +
+datum +
+"'); return false;\"" +       
     " onclick=\"zelleBearbeiten('" +
     fahrer.name +
     "','" +
     datum +
     "')\">" +
 
-                "<div class='dienst'>" +
-                text1 +
-                "</div>" +
+              "<div class='dienst' style='position:relative;'>" +
+text1 +
+(infoSymbol
+    ? "<span style='position:absolute; top:0; right:2px;'>" +
+      infoSymbol +
+      "</span>"
+    : "") +
+"</div>" +
 
                 "<div class='fahrzeug'>" +
                 text2 +
@@ -2304,11 +3318,15 @@ await ladeDienste();
 await ladeFahrzeuge();
 await ladeWochenmatrix();
 await ladePlanung();
-  await ladeGespeicherteOffeneDienste();  
+  await ladeGespeicherteOffeneDienste(); 
+    await ladeAktiveDienstteilungen();
+await ladeAktiveZusatzdienste();   
+    await ladeZellenInformationen();
 await ladeFehlzeiten(); 
 await ladeFahrer();
     fuelleStandorte();
 await ladeAlleFahrer();
+    
  ladePlan ();
     starteRealtime();
 };
@@ -2319,15 +3337,12 @@ async function ladeWochenmatrix() {
             .from("Wochenmatrix")
             .select("*");
 
-    wochenmatrix = data;
- 
-
     if (error) {
-
-        console.log(error);
+        console.error(error);
         return;
     }
 
+    wochenmatrix = data || [];
 }
 
 async function ladeFahrer() {
@@ -2503,6 +3518,25 @@ async function ladeAbwesenheitsarten() {
         data;
 
 }
+function istDienstAktiv(dienstName, datum) {
+    const dienst = dienste.find(
+        d => d.bezeichnung === dienstName
+    );
+
+    if (!dienst) {
+        return true;
+    }
+
+    if (
+        dienst.status === "Inaktiv" &&
+        dienst.inaktiv_ab &&
+        datum >= dienst.inaktiv_ab
+    ) {
+        return false;
+    }
+
+    return true;
+}
 async function ladeDienste() {
 
     const dienstSelect =
@@ -2568,7 +3602,12 @@ const dienstGruppe =
 
 dienstGruppe.label =
     "📋 Reguläre Dienste";
-    data.forEach(dienst => {
+data.filter(dienst =>
+    istDienstAktiv(
+        dienst.bezeichnung,
+        aktuellesDatum
+    )
+).forEach(dienst => {
 
         const option =
             document.createElement(
@@ -2578,8 +3617,10 @@ dienstGruppe.label =
         option.value =
             dienst.bezeichnung;
 
-        option.textContent =
-            dienst.bezeichnung;
+      option.textContent =
+    dienst.status === "Reserve"
+        ? "🟡 Reserve | " + dienst.bezeichnung
+        : dienst.bezeichnung;
 
         dienstGruppe.appendChild(
             option
@@ -2615,12 +3656,11 @@ fahrzeugStammdaten
             document.createElement(
                 "option"
             );
-
-        option.value =
-            fahrzeug.interne_ID;
-
-        option.textContent =
-            fahrzeug.interne_ID;
+option.value = String(fahrzeug.interne_ID);
+      option.textContent =
+    (fahrzeug.kennzeichen || "-") +
+    " | " +
+    fahrzeug.interne_ID;
 
         fahrzeugSelect.appendChild(
             option
@@ -2752,10 +3792,12 @@ select.innerHTML = "";
         option.value =
             fahrzeug.interne_ID;
 
-        option.text =
-            fahrzeug.kennzeichen +
-            " - " +
-            fahrzeug.interne_ID;
+      option.text =
+    fahrzeug.kennzeichen +
+    " | " +
+    fahrzeug.interne_ID +
+    " | " +
+    (fahrzeug.status || "Unbekannt");
 
         select.appendChild(
             option
@@ -2790,7 +3832,7 @@ async function fahrzeugStatusSpeichern() {
         document.getElementById(
             "fahrzeugStatusDatum").value;
 
-    const { error } =
+    const {data, error } =
         await supabaseClient
             .from("Fahrzeug_Stammdaten")
             .update({
@@ -2813,10 +3855,11 @@ async function fahrzeugStatusSpeichern() {
             ? statusDatum
             : null
 })
-            .eq(
-                "interne_ID",
-                fahrzeugID
-            );
+      .eq(
+    "interne_ID",
+    fahrzeugID
+)
+.select("interne_ID, status");  
 
     if (error) {
 
@@ -2833,17 +3876,13 @@ async function fahrzeugStatusSpeichern() {
 
 await ladeFahrzeuge();
 
-    zeigeMeldung(
-        "✅ Status geändert"
-    );
+await fahrzeugStatusAendern();
 
-    schliesseFahrzeugStatus();
+document.getElementById("fahrzeugStatusSelect").value =
+    fahrzeugID;
 
+zeigeMeldung("✅ Fahrzeugstatus geändert");
 }
-
-
-
-
 function dienstStatusAendern() {
 
     const select =
@@ -2864,8 +3903,10 @@ function dienstStatusAendern() {
             option.value =
                 dienst.bezeichnung;
 
-            option.textContent =
-                dienst.bezeichnung;
+          option.textContent =
+    dienst.bezeichnung +
+    " | " +
+    (dienst.status || "Unbekannt");
 
             select.appendChild(
                 option
@@ -3332,7 +4373,7 @@ async function fehlzeitLoeschen(id) {
         return;
     }
 
-    bestaetigeDplAenderung(
+   bestaetigeDplAenderung(
         fehlzeit.fahrer,
         fehlzeit.von + " bis " + fehlzeit.bis,
         fehlzeit.art,
@@ -3532,11 +4573,279 @@ function starteRealtime() {
                 await ladePlanung();
                 await ladeFehlzeiten();
                 await ladeFahrzeuge();
-
+                await ladeGespeicherteOffeneDienste();
+                await ladeAktiveDienstteilungen();
                 ladePlan();
 
             }
         )
         .subscribe();
 
+}
+function dienstteilungOeffnen() {
+
+    const fahrer1 =
+        document.getElementById("teilungFahrer1");
+
+    const fahrer2 =
+        document.getElementById("teilungFahrer2");
+
+    fahrer1.innerHTML = "";
+    fahrer2.innerHTML = "";
+
+    [fahrer1, fahrer2].forEach(select => {
+
+        const leer = document.createElement("option");
+        leer.value = "";
+        leer.textContent = "Fahrer auswählen";
+        select.appendChild(leer);
+
+        fahrerStammdaten.forEach(fahrer => {
+
+            const option = document.createElement("option");
+            option.value = fahrer.name;
+            option.textContent = fahrer.name;
+
+            select.appendChild(option);
+        });
+    });
+const fahrzeug1 =
+    document.getElementById("teilungFahrzeug1");
+
+const fahrzeug2 =
+    document.getElementById("teilungFahrzeug2");
+
+[fahrzeug1, fahrzeug2].forEach(select => {
+
+    select.innerHTML = "";
+
+    const leer = document.createElement("option");
+    leer.value = "";
+    leer.textContent = "Fahrzeug auswählen";
+    select.appendChild(leer);
+
+    fahrzeugStammdaten.forEach(fahrzeug => {
+
+        const option = document.createElement("option");
+
+        option.value = fahrzeug.interne_ID;
+
+        option.textContent =
+            fahrzeug.kennzeichen +
+            " - " +
+            fahrzeug.interne_ID;
+
+        select.appendChild(option);
+    });
+});
+    const dienstSelect =
+    document.getElementById("teilungDienst");
+
+dienstSelect.innerHTML = "";
+
+const leerDienst = document.createElement("option");
+leerDienst.value = "";
+leerDienst.textContent = "Dienst auswählen";
+dienstSelect.appendChild(leerDienst);
+
+dienste.forEach(dienst => {
+
+    const option = document.createElement("option");
+
+    option.value = dienst.bezeichnung;
+    option.textContent = dienst.bezeichnung;
+
+    dienstSelect.appendChild(option);
+});
+
+if (dragDropDaten?.dienst) {
+
+    const dienstVorhanden = Array.from(
+        dienstSelect.options
+    ).some(option =>
+        option.value === dragDropDaten.dienst
+    );
+
+    if (!dienstVorhanden) {
+        const option = document.createElement("option");
+        option.value = dragDropDaten.dienst;
+        option.textContent = dragDropDaten.dienst;
+        dienstSelect.appendChild(option);
+    }
+
+    dienstSelect.value = dragDropDaten.dienst;
+}
+    if (dragDropDaten?.fahrer) {
+    fahrer1.value = dragDropDaten.fahrer;
+}
+    document.getElementById("dienstteilungOverlay")
+        .style.display = "flex";
+}
+
+async function dienstteilungSchliessen() {
+    document.getElementById("dienstteilungOverlay")
+        .style.display = "none";
+
+       await teilungSperrenFreigeben();
+
+    if (dragDropDaten) {
+        await dragDropAbbrechen();
+    }
+}
+
+async function teilungSperrenSetzen(fahrer1, fahrer2, datum) {
+    const zellen = [
+        { fahrer: fahrer1, datum },
+        { fahrer: fahrer2, datum }
+    ].sort((a, b) => a.fahrer.localeCompare(b.fahrer));
+
+    for (const zelle of zellen) {
+        const bereitsGesperrt = teilungSperren.some(
+            s => s.fahrer === zelle.fahrer &&
+                 s.datum === zelle.datum
+        );
+
+        if (bereitsGesperrt) continue;
+
+        const { data, error } = await supabaseClient.rpc(
+            "dpl_zelle_sperren",
+            {
+                p_fahrer: zelle.fahrer,
+                p_datum: zelle.datum
+            }
+        );
+
+        if (error || data !== true) {
+            await teilungSperrenFreigeben();
+            zeigeMeldung(
+                "🔒 Mindestens eine Fahrerzelle ist gesperrt"
+            );
+            return false;
+        }
+
+        teilungSperren.push(zelle);
+    }
+
+    starteTeilungSperrVerlaengerung();
+    return true;
+}
+function teilungInfoUmschalten() {
+
+    const bereich =
+        document.getElementById("teilungInfoBereich");
+
+    if (!bereich) return;
+
+    bereich.style.display =
+        bereich.style.display === "none"
+            ? "block"
+            : "none";
+}
+function teilungTeilInfoUmschalten(teil) {
+
+    const bereich = document.getElementById(
+        "teilungInfoBereich" + teil
+    );
+
+    if (!bereich) return;
+
+    bereich.style.display =
+        bereich.style.display === "none"
+            ? "block"
+            : "none";
+}
+async function dienstteilungSpeichern() {
+
+    const datum =
+        document.getElementById("teilungDatum").value;
+
+    const dienst =
+        document.getElementById("teilungDienst").value;
+
+    const fahrer1 =
+        document.getElementById("teilungFahrer1").value;
+
+    const fahrer2 =
+        document.getElementById("teilungFahrer2").value;
+
+    const fahrzeug1 =
+        document.getElementById("teilungFahrzeug1").value;
+
+    const fahrzeug2 =
+        document.getElementById("teilungFahrzeug2").value;
+
+    const info =
+        document.getElementById("teilungInfo").value.trim();
+    const info1 =
+    document.getElementById("teilungInfo1").value.trim();
+
+const info2 =
+    document.getElementById("teilungInfo2").value.trim();
+
+    if (!datum || !dienst || !fahrer1 || !fahrer2) {
+        zeigeMeldung("⚠️ Bitte Dienst und beide Fahrer auswählen");
+        return;
+    }
+
+    if (fahrer1 === fahrer2) {
+        zeigeMeldung("⚠️ Bitte zwei unterschiedliche Fahrer auswählen");
+        return;
+    }
+    const sperrenErfolgreich =
+    await teilungSperrenSetzen(fahrer1, fahrer2, datum);
+
+if (!sperrenErfolgreich) {
+    return;
+}
+    document.getElementById("dienstteilungOverlay")
+    .style.display = "none";
+    teilungBestaetigungOffen = true;
+bestaetigeDplAenderung(
+
+    fahrer1 + " / " + fahrer2,
+    datum,
+  "Dienst: " + dienst,
+
+"Dienstteilung: " + dienst + "<br><br>" +
+"Teil 1: " + fahrer1 + "<br>" +
+"Fahrzeug: " + (fahrzeug1 || "-") + "<br><br>" +
+"Teil 2: " + fahrer2 + "<br>" +
+"Fahrzeug: " + (fahrzeug2 || "-"),
+    async function () {
+        teilungBestaetigungOffen = false;
+        try {
+            const { data, error } = await supabaseClient.rpc(
+                "dpl_dienstteilung_speichern",
+                {
+                    p_datum: datum,
+                    p_dienst: dienst,
+                    p_fahrer1: fahrer1,
+                    p_fahrer2: fahrer2,
+                    p_fahrzeug1: fahrzeug1,
+                    p_fahrzeug2: fahrzeug2,
+                    p_info: info,
+                    p_info1: info1,
+                    p_info2: info2
+                }
+            );
+
+            if (error) throw error;
+
+            zeigeMeldung("✅ Dienstteilung gespeichert");
+
+            await ladeAktiveDienstteilungen();
+            ladePlan();
+
+            await dienstteilungSchliessen();
+
+        } catch (error) {
+            console.error(error);
+            zeigeMeldung("❌ Dienstteilung konnte nicht gespeichert werden");
+
+        } finally {
+            await teilungSperrenFreigeben();
+        }
+    }
+);
+    
 }
